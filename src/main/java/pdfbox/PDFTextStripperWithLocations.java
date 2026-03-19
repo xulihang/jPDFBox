@@ -75,22 +75,22 @@ public class PDFTextStripperWithLocations
 	                    TextPosition firstPosition = textPositions.get(0);
 	                    float PageHeight=firstPosition.getPageHeight();
 	                    float PageWidth=firstPosition.getPageWidth();
-	                    float X,Y,maxX,maxY;
+	                    float minX,minY,maxX,maxY;
 	                    maxX=0;
 	                    maxY=0;	          
-	                    X= firstPosition.getX();
-	                    Y= firstPosition.getY();
+	                    minX= firstPosition.getX();
+	                    minY= firstPosition.getY();
 	                    for (int i=0;i<=textPositions.size()-1;i++){
 	                    	TextPosition pos = textPositions.get(i);
-	                    	X=Math.min(X, pos.getX());
-	                    	Y=Math.min(Y, pos.getY());
+	                    	minX=Math.min(minX, pos.getX());
+	                    	minY=Math.min(minY, pos.getY());
 	                    	maxX = Math.max(pos.getX()+pos.getWidth(),maxX);	                    			;
 	                    	maxY = Math.max(pos.getY()+pos.getHeight(),maxY);	                    	
 	                    }	   
 	                    float width,height;
-	                    width=maxX-X;
-	                    height=maxY-Y;
-	                    writeString(String.format("%s	%s	%s	%s	", X/PageWidth,(Y-height)/PageHeight,width/PageWidth,height/PageHeight));
+	                    width=maxX-minX;
+	                    height=maxY-minY;
+	                    writeString(String.format("%s	%s	%s	%s	", minX/PageWidth,(minY - height)/PageHeight,width/PageWidth,height/PageHeight));
 	                    startOfLine = false;
 	                }
 	                super.writeString(text, textPositions);
