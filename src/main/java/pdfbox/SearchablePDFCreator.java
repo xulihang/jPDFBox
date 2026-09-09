@@ -97,10 +97,9 @@ public class SearchablePDFCreator {
                 contentStream.showText(line.text);
                 contentStream.endText();
             } else {
-                // Rotated text: anchor at the Ocr box centre. Pick the font size so the
-                // rotated string just fits the box (handles 90° / 45° / any angle), and
-                // skip the horizontal/vertical page-edge clamping, because the text is
-                // no longer anchored left-aligned to the page's top-left corner.
+                // Rotated text: anchor at the OCR box center. The font size below grows
+                // so the rotated string fills the box (see fitRotatedFontSize). The
+                // page-edge clamps are skipped: centering already keeps it on the page.
                 fi = fitRotatedFontSize(font, line.text,
                         (float) line.width * (float) percent,
                         (float) line.height * (float) percent,
@@ -120,51 +119,53 @@ public class SearchablePDFCreator {
     }
 
     /**
-     * Compute a font size so that the string, laid out locally (unrotated) and then
-     * rotated by {@code angleDeg}, keeps the projections of its own rectangle inside
-     * the OCR bounding box ({@code bbWidth} x {@code bbHeight}).
+     * Compute the font size for a rotated OCR line so the text <em>fills</em> the box
+     * rather than merely fitting inside it.
      *
-     * <p>This is angle-agnostic: it fits an axis-aligned box containing the rotated
-     * text, so it works for 90°, 45° and any other angle, without assuming which OCR
-     * box axis is the reading direction.</p>
+     * <p>Coordinate model (per how OCR reports rotated words): {@code bbWidth} runs
+     * along the string in its own reading frame and {@code bbHeight} is the glyph
+     * thickness - regardless of the display angle. So the <em>laid out string length</em>
+     * {@code textWidth} must be pushed to fill {@code bbWidth}, and the <em>glyph
+     * height</em> {@code textHeight} merely has to stay within {@code bbHeight}. The
+     * display rotation in {@code angleDeg} affects only orientation on the page, not
+     * which box side is the reading length - so sizing ignores the angle.</p>
      *
-     * <p>The returned {@link FontInfo#textWidth}/{@link FontInfo#textHeight} are the
-     * <em>local, unrotated</em> laid-out extents, which is what center alignment needs.</p>
+     * <p>For a 90 degree line that is exactly what you asked: the OCR {@code width} (here the
+     * reading/long side of the box) becomes the visible vertical height after rotation,
+     * and growing the font until the string length fills it makes vertical text fill the
+     * tall region. The earlier version sized off paper-axis projections (or shrank only
+     * from 17), which under-filled tall vertical boxes.</p>
      */
     private static FontInfo fitRotatedFontSize(PDFont font, String text,
                                                float bbWidth, float bbHeight,
                                                double angleDeg) throws IOException {
-        // Full angle (not reduced mod 90): this distinguishes 0° (reads along x)
-        // from 90° (reads along y), which the projection formula below needs.
-        double t = Math.toRadians(angleDeg);
-        double ax = Math.abs(Math.cos(t));
-        double ay = Math.abs(Math.sin(t));
+        // angleDeg is intentionally unused: per the model in the Javadoc, sizing fills
+        // the reading-axis length (bbWidth) and rotation only affects orientation in
+        // addRotatedText, not which box side is the length.
 
-        int fontSize = 17;
-        float textWidth;
-        float textHeight;
-        do {
-            fontSize--;
-            textWidth = font.getStringWidth(text) / 1000 * fontSize;
-            textHeight = font.getFontDescriptor().getFontBoundingBox().getHeight() / 1000 * fontSize;
-            // The string is a rectangle of laid-out size (textWidth × textHeight).
-            // Once rotated by the angle, its axis-aligned projections are:
-            float spanX = (float)(textWidth * ax + textHeight * ay);
-            float spanY = (float)(textWidth * ay + textHeight * ax);
-            if (fontSize <= 1 || (spanX <= bbWidth && spanY <= bbHeight)) {
+        // Grow until the laid length nears the box length or the glyph height would
+        // exceed the box thickness. Small step so the returned size isn't over-shot.
+        float best = 1, bestW = 0, bestH = 0;
+        for (float f = 1f; f <= 500f; ) {
+            float tw = font.getStringWidth(text) / 1000f * f;
+            float th = font.getFontDescriptor().getFontBoundingBox().getHeight() / 1000f * f;
+            // Fill the length; keep the thickness in the box.
+            if (tw > bbWidth + 0.5f || th > bbHeight + 0.5f) {
                 break;
             }
-        } while (true);
+            best = f; bestW = tw; bestH = th;
+            f += 0.5f;
+        }
 
         FontInfo fi = new FontInfo();
-        fi.fontSize = fontSize;
-        fi.textHeight = textHeight;
-        fi.textWidth = textWidth;
+        fi.fontSize   = Math.max((int) best, 1);
+        fi.textWidth  = Math.max(bestW, 1);
+        fi.textHeight = Math.max(bestH, 1);
         return fi;
     }
 
     /**
-     * Add a single text line rotated arbitrarily (e.g. 45° or 90°), anchored at the
+     * Add a single text line rotated arbitrarily (e.g. 45 or 90), anchored at the
      * center of its OCR bounding box.
      *
      * <p>In the text's local frame the baseline start is the origin and glyphs are
@@ -181,14 +182,15 @@ public class SearchablePDFCreator {
      * {@code (e,f) = Pc - Rot * Lc}.
      *
      * <p>Vertical alignment to the OCR box is approximate: glyphs rise above the
-     * baseline, so the baseline itself is drawn slightly below the box center. Tune
-     * {@code BASELINE_DROP} (fraction of line height below the box center) to taste.
+     * baseline, so the baseline is drawn a little below the box center. The factor
+     * {@code 0.28 * textHeight} used below is a rough drop tuned against the font;
+     * adjust it when the vertical fill looks off-center.
      */
     private static void addRotatedText(PDPageContentStream cs, TextLine line,
                                        float x, float y, double percent,
                                        FontInfo fi, PDFont font) throws IOException {
         // --- Rotation ---- -------------------------------------------------
-        // "+angle°" turns the reading direction counter-clockwise in the upright
+        // "+angle" turns the reading direction counter-clockwise in the upright
         // page. If OCR reports the angle clockwise (as measured in its y-down
         // image frame), negate here:
         double theta = Math.toRadians(line.angle);
