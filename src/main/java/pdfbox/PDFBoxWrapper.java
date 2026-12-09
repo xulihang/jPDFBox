@@ -121,6 +121,28 @@ public class PDFBoxWrapper {
 		return new ArrayList<Object>();
 	}
 
+	/**
+	 * Repairs fonts whose text copies as garbage because they have no usable
+	 * Unicode mapping. Glyphs are identified by matching their shapes against
+	 * reference fonts, and the result is written back as ToUnicode maps. The
+	 * visual appearance of the document is not changed.
+	 *
+	 * @param outputPath destination PDF file
+	 * @param referenceFontPaths semicolon-separated list of font files or
+	 *                           directories used for glyph matching. When
+	 *                           empty, system fonts are used.
+	 * @return a human readable repair report
+	 */
+	public String RepairGarbledText(String outputPath, String referenceFontPaths) throws IOException {
+		GarbledTextFixer.Options options = new GarbledTextFixer.Options();
+		for (File font : GarbledTextFixer.parseFontPaths(referenceFontPaths)) {
+			options.addReferenceFont(font);
+		}
+		GarbledTextFixer.Result result = GarbledTextFixer.repair(document, options);
+		document.save(outputPath);
+		return result.toText();
+	}
+
 	public void Close() throws IOException{
 		document.close();
 	}
