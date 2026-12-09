@@ -11,13 +11,17 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.pdfbox.contentstream.operator.Operator;
 import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSBase;
+import org.apache.pdfbox.cos.COSFloat;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSNumber;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.pdfparser.PDFStreamParser;
 import org.apache.pdfbox.pdfwriter.ContentStreamWriter;
@@ -28,6 +32,8 @@ import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.common.PDStream;
 import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.font.PDFontDescriptor;
+import org.apache.pdfbox.pdmodel.graphics.PDXObject;
+import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import org.apache.pdfbox.util.Matrix;
 
 /**
@@ -35,15 +41,19 @@ import org.apache.pdfbox.util.Matrix;
  * extraction (copy/paste, OCR pipeline, ...) reports them in the order of
  * caller supplied text boxes.
  *
- * <p>A "text block" is a {@code BT ... ET} sequence, together with the
- * enclosing {@code q ... Q} / {@code BDC ... EMC} containers when those wrap
- * exactly this one text block. Reordering happens at the outermost level that
- * still allows the blocks to be moved independently, so graphics state and
- * positions are preserved.</p>
+ * <p>A text block is one {@code BT ... ET} sequence. Text is often nested inside
+ * form XObjects (e.g. PDFs exported by design tools or Dynamsoft samples), so
+ * the page content stream is scanned recursively through form XObjects.</p>
  *
- * <p>Boxes are matched to text blocks geometrically (they should contain the
- * block). Unmatched blocks keep their original relative order and position in
- * the stream.</p>
+ * <p>PDF does not require {@code q ... Q} and {@code BDC ... EMC} to nest
+ * consistently, and real files interleave them. Moving raw token ranges would
+ * therefore break the graphics state. Instead each moved block is replaced by a
+ * self-contained snippet that restores the transformation matrix and the text /
+ * colour / graphics state that were in effect where the block was drawn.
+ * Unmatched blocks are left untouched.</p>
+ *
+ * <p>Boxes are matched to text blocks geometrically and in caller order.
+ * Unmatched blocks keep their original relative order.</p>
  */
 public final class PDFTextSorter {
 
@@ -60,233 +70,212 @@ public final class PDFTextSorter {
      *                 commas or whitespace.
      * @param normalized true when the box values are fractions of the page
      *                 size (0..1), false when they are points
-     * @return number of text blocks that were matched to a box and reordered
+     * @return number of text blocks that were matched to a box
      */
-    public static int sortPage(PDDocument document, int pageNum, List<String> boxes, boolean normalized)
+    public static int sortPage(PDDocument document, int pageNum, List<?> boxes, boolean normalized)
             throws IOException {
-        if (boxes == null || boxes.size() < 2) {
+        List<String> boxStrings = normalizeBoxes(boxes);
+        if (boxStrings.size() < 2) {
             return 0;
         }
         PDPage page = document.getPage(pageNum - 1);
-        List<Rectangle2D.Float> targetBoxes = toUserBoxes(page, boxes, normalized);
+        List<Rectangle2D.Float> targetBoxes = toUserBoxes(page, boxStrings, normalized);
 
-        List<Object> tokens = new ArrayList<Object>();
-        PDFStreamParser parser = new PDFStreamParser(page);
-        parser.parse();
-        tokens.addAll(parser.getTokens());
-        parser.close();
+        List<Scope> scopes = new ArrayList<Scope>();
+        collectScopes(parsePage(page), new Matrix(), page.getResources(), page, null,
+                new HashSet<COSBase>(), scopes);
 
-        List<Unit> groups = findTextGroups(tokens);
-        if (groups.size() < 2) {
-            System.out.println("SortTextByBoxes: found " + groups.size() + " reorderable text block(s), nothing to do.");
+        List<TextBlock> allBlocks = new ArrayList<TextBlock>();
+        for (Scope scope : scopes) {
+            allBlocks.addAll(scope.blocks);
+        }
+        if (allBlocks.size() < 2) {
+            System.out.println("SortTextByBoxes: found " + allBlocks.size()
+                    + " text block(s), nothing to do.");
             return 0;
         }
 
-        List<TextBlock> blocks = measure(page, tokens, groups);
-        int[] boxOfGroup = match(targetBoxes, blocks);
+        int[] boxOfBlock = match(targetBoxes, allBlocks);
         int matched = 0;
-        for (int b : boxOfGroup) {
+        for (int b : boxOfBlock) {
             if (b >= 0) {
                 matched++;
             }
         }
         if (matched < 2) {
-            System.out.println("SortTextByBoxes: matched " + matched + " text block(s), nothing to reorder.");
+            System.out.println("SortTextByBoxes: matched only " + matched + " of " + allBlocks.size()
+                    + " text block(s), nothing to reorder.");
+            printBlocks(page, scopes, boxOfBlock);
             return matched;
         }
 
-        // Replace the matched blocks, in place, by the blocks reordered according
-        // to their box index. Unmatched blocks keep their original slots.
-        List<Integer> matchedGroups = new ArrayList<Integer>();
-        for (int i = 0; i < groups.size(); i++) {
-            if (boxOfGroup[i] >= 0) {
-                matchedGroups.add(i);
+        int appliedScopes = 0;
+        int global = 0;
+        for (Scope scope : scopes) {
+            int count = scope.blocks.size();
+            if (count == 0) {
+                continue;
             }
-        }
-        Collections.sort(matchedGroups, new Comparator<Integer>() {
-            @Override
-            public int compare(Integer a, Integer b) {
-                return Integer.compare(boxOfGroup[a], boxOfGroup[b]);
+            int[] local = new int[count];
+            boolean any = false;
+            for (int i = 0; i < count; i++) {
+                local[i] = boxOfBlock[global + i];
+                if (local[i] >= 0) {
+                    any = true;
+                }
             }
-        });
-        Unit[] newOrder = new Unit[groups.size()];
-        int next = 0;
-        for (int i = 0; i < groups.size(); i++) {
-            if (boxOfGroup[i] >= 0) {
-                newOrder[i] = groups.get(matchedGroups.get(next++));
+            if (!any) {
+                global += count;
+                continue;
+            }
+            List<Object> reordered = reorderTokens(scope.tokens, scope.blocks, local);
+            if (scope.page != null) {
+                writePageContents(document, scope.page, reordered);
             } else {
-                newOrder[i] = groups.get(i);
+                writeStreamContents(scope.formStream, reordered);
             }
+            appliedScopes++;
+            for (int i = 0; i < count; i++) {
+                TextBlock block = scope.blocks.get(i);
+                System.out.println("  " + (scope.page != null ? "page" : "form") + " slot " + i
+                        + (local[i] >= 0 ? " <- box " + local[i] : " (unchanged)")
+                        + " bbox=" + formatBox(page, block) + " \"" + block.text + "\"");
+            }
+            global += count;
         }
 
-        List<Object> reordered = new ArrayList<Object>(tokens.size());
-        int cursor = 0;
-        for (int slot = 0; slot < groups.size(); slot++) {
-            Unit original = groups.get(slot);
-            while (cursor < original.start) {
-                reordered.add(tokens.get(cursor++));
-            }
-            Unit source = newOrder[slot];
-            for (int t = source.start; t < source.end; t++) {
-                reordered.add(tokens.get(t));
-            }
-            cursor = original.end;
-        }
-        while (cursor < tokens.size()) {
-            reordered.add(tokens.get(cursor++));
-        }
-
-        writePageContents(document, page, reordered);
-        System.out.println("SortTextByBoxes: reordered " + matched + " of " + groups.size()
-                + " text block(s) on page " + pageNum + ".");
-        for (int i = 0; i < groups.size(); i++) {
-            System.out.println("  slot " + i + (boxOfGroup[i] >= 0 ? " <- box " + boxOfGroup[i] : " (unchanged)")
-                    + ": " + blocks.get(i).text);
-        }
+        System.out.println("SortTextByBoxes: reordered " + matched + " of " + allBlocks.size()
+                + " text block(s) in " + appliedScopes + " scope(s) on page " + pageNum + ".");
         return matched;
     }
 
     // ------------------------------------------------------------------
-    // Content stream parsing
+    // Scopes: page content and (nested) form XObjects
     // ------------------------------------------------------------------
 
-    /** A balanced group of tokens: an operator pair (q/Q, BT/ET, BMC/BDC/EMC). */
-    private static final class Unit {
-        final String kind;
-        final int start;
-        int end;
-        final List<Unit> children = new ArrayList<Unit>();
-        final List<Integer> leaves = new ArrayList<Integer>();
+    private static final class Scope {
+        final List<Object> tokens;
+        final List<TextBlock> blocks;
+        final Matrix baseCtm;
+        final PDResources resources;
+        final PDPage page;
+        final COSStream formStream;
 
-        Unit(String kind, int start) {
-            this.kind = kind;
-            this.start = start;
+        Scope(List<Object> tokens, List<TextBlock> blocks, Matrix baseCtm, PDResources resources,
+              PDPage page, COSStream formStream) {
+            this.tokens = tokens;
+            this.blocks = blocks;
+            this.baseCtm = baseCtm;
+            this.resources = resources;
+            this.page = page;
+            this.formStream = formStream;
         }
     }
 
-    private static boolean isOperator(Object token, String name) {
-        return token instanceof Operator && name.equals(((Operator) token).getName());
+    private static List<Object> parsePage(PDPage page) throws IOException {
+        PDFStreamParser parser = new PDFStreamParser(page);
+        parser.parse();
+        List<Object> tokens = new ArrayList<Object>(parser.getTokens());
+        parser.close();
+        return tokens;
     }
 
-    private static Unit buildTree(List<Object> tokens) {
-        Unit root = new Unit("root", 0);
-        Deque<Unit> stack = new ArrayDeque<Unit>();
-        stack.push(root);
+    private static List<Object> parseStream(COSStream stream) throws IOException {
+        PDFStreamParser parser = new PDFStreamParser(stream);
+        parser.parse();
+        List<Object> tokens = new ArrayList<Object>(parser.getTokens());
+        parser.close();
+        return tokens;
+    }
+
+    private static void collectScopes(List<Object> tokens, Matrix baseCtm, PDResources resources,
+                                      PDPage page, COSStream formStream,
+                                      Set<COSBase> visitedForms, List<Scope> out) throws IOException {
+        out.add(new Scope(tokens, measure(tokens, baseCtm, resources), baseCtm, resources, page, formStream));
+
+        Matrix ctm = baseCtm.clone();
+        Deque<Matrix> ctmStack = new ArrayDeque<Matrix>();
         for (int i = 0; i < tokens.size(); i++) {
             Object token = tokens.get(i);
-            Unit current = stack.peek();
             if (!(token instanceof Operator)) {
-                current.leaves.add(i);
                 continue;
             }
             String name = ((Operator) token).getName();
-            if ("q".equals(name) || "BT".equals(name) || "BMC".equals(name) || "BDC".equals(name)) {
-                int unitStart = i;
-                if ("BMC".equals(name) || "BDC".equals(name)) {
-                    // Keep the tag operands ("/P<</MCID 0>>") with their BDC/EMC pair.
-                    while (unitStart > 0 && !(tokens.get(unitStart - 1) instanceof Operator)) {
-                        unitStart--;
-                    }
-                    while (!current.leaves.isEmpty()
-                            && current.leaves.get(current.leaves.size() - 1) >= unitStart) {
-                        current.leaves.remove(current.leaves.size() - 1);
-                    }
+            if ("q".equals(name)) {
+                ctmStack.push(ctm.clone());
+            } else if ("Q".equals(name)) {
+                if (!ctmStack.isEmpty()) {
+                    ctm = ctmStack.pop();
                 }
-                Unit unit = new Unit(name, unitStart);
-                current.children.add(unit);
-                stack.push(unit);
-            } else if ("Q".equals(name) || "ET".equals(name) || "EMC".equals(name)) {
-                if (closes(stack.peek().kind, name)) {
-                    Unit unit = stack.pop();
-                    unit.end = i + 1;
-                } else {
-                    current.leaves.add(i);
+            } else if ("cm".equals(name)) {
+                List<COSBase> operands = operandsBefore(tokens, i);
+                if (operands.size() >= 6) {
+                    ctm.concatenate(new Matrix(number(operands, 0), number(operands, 1),
+                            number(operands, 2), number(operands, 3), number(operands, 4),
+                            number(operands, 5)));
                 }
-            } else {
-                current.leaves.add(i);
-            }
-        }
-        while (stack.size() > 1) {
-            stack.pop().end = tokens.size();
-        }
-        root.end = tokens.size();
-        return root;
-    }
-
-    private static boolean closes(String open, String close) {
-        if ("Q".equals(close)) {
-            return "q".equals(open);
-        }
-        if ("ET".equals(close)) {
-            return "BT".equals(open);
-        }
-        return "EMC".equals(close) && ("BMC".equals(open) || "BDC".equals(open));
-    }
-
-    private static boolean containsText(Unit unit) {
-        if ("BT".equals(unit.kind)) {
-            return true;
-        }
-        for (Unit child : unit.children) {
-            if (containsText(child)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Finds the set of sibling text units that can safely be moved about each
-     * other: descend while a container has a single text-bearing child, and stop
-     * at the first level with two or more text-bearing children.
-     */
-    private static List<Unit> findTextGroups(List<Object> tokens) {
-        Unit root = buildTree(tokens);
-        List<Unit> groups = new ArrayList<Unit>();
-        if (collectGroups(root, tokens, groups) && groups.size() >= 2) {
-            return groups;
-        }
-        return new ArrayList<Unit>();
-    }
-
-    private static boolean collectGroups(Unit unit, List<Object> tokens, List<Unit> out) {
-        if ("BT".equals(unit.kind)) {
-            out.add(unit);
-            return true;
-        }
-        List<Unit> textChildren = new ArrayList<Unit>();
-        for (Unit child : unit.children) {
-            if (containsText(child)) {
-                textChildren.add(child);
-            }
-        }
-        if (textChildren.size() >= 2) {
-            // Moving a block across a cm operator at this level would change its
-            // transformation matrix, so refuse to reorder this level.
-            int from = textChildren.get(0).start;
-            int to = textChildren.get(textChildren.size() - 1).end;
-            for (int index : unit.leaves) {
-                if (index > from && index < to && isOperator(tokens.get(index), "cm")) {
-                    return false;
+            } else if ("Do".equals(name) && resources != null) {
+                List<COSBase> operands = operandsBefore(tokens, i);
+                if (operands.size() != 1 || !(operands.get(0) instanceof COSName)) {
+                    continue;
                 }
+                PDXObject xobject;
+                try {
+                    xobject = resources.getXObject((COSName) operands.get(0));
+                } catch (IOException e) {
+                    continue;
+                }
+                if (!(xobject instanceof PDFormXObject)) {
+                    continue;
+                }
+                PDFormXObject form = (PDFormXObject) xobject;
+                COSStream stream = form.getCOSObject();
+                if (!visitedForms.add(stream)) {
+                    continue;
+                }
+                Matrix formCtm = ctm.clone();
+                try {
+                    formCtm.concatenate(form.getMatrix());
+                } catch (RuntimeException e) {
+                    // no /Matrix: identity
+                }
+                PDResources formResources = form.getResources() != null
+                        ? form.getResources() : resources;
+                collectScopes(parseStream(stream), formCtm, formResources, null, stream,
+                        visitedForms, out);
             }
-            out.addAll(textChildren);
-            return true;
         }
-        if (textChildren.size() == 1) {
-            return collectGroups(textChildren.get(0), tokens, out);
+    }
+
+    private static List<COSBase> operandsBefore(List<Object> tokens, int index) {
+        List<COSBase> operands = new ArrayList<COSBase>();
+        int i = index - 1;
+        while (i >= 0 && !(tokens.get(i) instanceof Operator)) {
+            operands.add(0, (COSBase) tokens.get(i));
+            i--;
         }
-        return false;
+        return operands;
+    }
+
+    private static float number(List<COSBase> operands, int index) {
+        if (index >= operands.size() || !(operands.get(index) instanceof COSNumber)) {
+            return 0f;
+        }
+        return ((COSNumber) operands.get(index)).floatValue();
     }
 
     // ------------------------------------------------------------------
-    // Bounding boxes of text blocks
+    // Text blocks and text state
     // ------------------------------------------------------------------
 
     private static final class TextBlock {
         final float[] bbox = { Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE };
         final StringBuilder text = new StringBuilder();
         boolean hasText;
+        int start;
+        int end;
+        Matrix ctm;
+        State state;
 
         void add(float x0, float y0, float x1, float y1) {
             bbox[0] = Math.min(bbox[0], Math.min(x0, x1));
@@ -297,47 +286,125 @@ public final class PDFTextSorter {
         }
     }
 
-    private static List<TextBlock> measure(PDPage page, List<Object> tokens, List<Unit> groups) {
-        List<TextBlock> blocks = new ArrayList<TextBlock>();
-        for (int i = 0; i < groups.size(); i++) {
-            blocks.add(new TextBlock());
-        }
-        PDResources resources = page.getResources();
-        TextState state = new TextState();
-        state.resources = resources;
-        int groupIndex = 0;
-        for (int i = 0; i < tokens.size(); i++) {
-            while (groupIndex < groups.size() && i >= groups.get(groupIndex).end) {
-                groupIndex++;
-            }
-            boolean insideGroup = groupIndex < groups.size()
-                    && i >= groups.get(groupIndex).start && i < groups.get(groupIndex).end;
-            TextBlock block = insideGroup ? blocks.get(groupIndex) : null;
-            state.processToken(tokens, i, block);
-        }
-        return blocks;
-    }
-
-    /** Text/graphics state machine used to compute glyph boxes in user space. */
-    private static final class TextState {
-        PDResources resources;
-        Matrix ctm = new Matrix();
-        final Deque<Matrix> ctmStack = new ArrayDeque<Matrix>();
-        Matrix tm = new Matrix();
-        Matrix tlm = new Matrix();
+    /** Graphics + text state snapshot (the subset that affects text rendering). */
+    private static final class State {
         PDFont font;
+        COSName fontName;
         float fontSize;
         float charSpacing;
         float wordSpacing;
         float horizontalScaling = 1f;
+        float horizontalScalingPercent = 100f;
         float leading;
         float rise;
+        int renderMode;
+        float lineWidth = 1f;
+        boolean lineWidthSet;
+        List<Object> fill;
+        List<Object> fillCs;
+        List<Object> stroke;
+        List<Object> strokeCs;
+        List<Object> extGState;
 
-        private static float number(List<COSBase> operands, int index) {
-            if (index >= operands.size() || !(operands.get(index) instanceof COSNumber)) {
-                return 0f;
+        State copy() {
+            State s = new State();
+            s.font = font;
+            s.fontName = fontName;
+            s.fontSize = fontSize;
+            s.charSpacing = charSpacing;
+            s.wordSpacing = wordSpacing;
+            s.horizontalScaling = horizontalScaling;
+            s.horizontalScalingPercent = horizontalScalingPercent;
+            s.leading = leading;
+            s.rise = rise;
+            s.renderMode = renderMode;
+            s.lineWidth = lineWidth;
+            s.lineWidthSet = lineWidthSet;
+            s.fill = fill;
+            s.fillCs = fillCs;
+            s.stroke = stroke;
+            s.strokeCs = strokeCs;
+            s.extGState = extGState;
+            return s;
+        }
+
+        /** Appends the operators that restore this state inside a q ... Q wrapper. */
+        void appendTo(List<Object> out) {
+            if (fill != null) {
+                out.addAll(fill);
             }
-            return ((COSNumber) operands.get(index)).floatValue();
+            if (stroke != null) {
+                out.addAll(stroke);
+            }
+            if (extGState != null) {
+                out.addAll(extGState);
+            }
+            if (lineWidthSet) {
+                out.add(new COSFloat(lineWidth));
+                out.add(Operator.getOperator("w"));
+            }
+            out.add(new COSFloat(charSpacing));
+            out.add(Operator.getOperator("Tc"));
+            out.add(new COSFloat(wordSpacing));
+            out.add(Operator.getOperator("Tw"));
+            out.add(new COSFloat(horizontalScalingPercent));
+            out.add(Operator.getOperator("Tz"));
+            out.add(new COSFloat(leading));
+            out.add(Operator.getOperator("TL"));
+            out.add(new COSFloat(renderMode));
+            out.add(Operator.getOperator("Tr"));
+            out.add(new COSFloat(rise));
+            out.add(Operator.getOperator("Ts"));
+            if (fontName != null) {
+                out.add(fontName);
+                out.add(new COSFloat(fontSize));
+                out.add(Operator.getOperator("Tf"));
+            }
+        }
+    }
+
+    private static List<TextBlock> measure(List<Object> tokens, Matrix baseCtm, PDResources resources) {
+        List<TextBlock> blocks = new ArrayList<TextBlock>();
+        TextState state = new TextState(resources, baseCtm);
+        TextBlock current = null;
+        for (int i = 0; i < tokens.size(); i++) {
+            Object token = tokens.get(i);
+            if (token instanceof Operator) {
+                String name = ((Operator) token).getName();
+                if ("BT".equals(name)) {
+                    current = new TextBlock();
+                    current.start = i;
+                    current.ctm = state.ctm.clone();
+                    current.state = state.state.copy();
+                    blocks.add(current);
+                } else if ("ET".equals(name) && current != null) {
+                    current.end = i + 1;
+                    current = null;
+                }
+            }
+            state.processToken(tokens, i, current);
+        }
+        for (TextBlock block : blocks) {
+            if (block.end == 0) {
+                block.end = tokens.size();
+            }
+        }
+        return blocks;
+    }
+
+    /** Replays a content stream to compute glyph boxes and capture state. */
+    private static final class TextState {
+        final PDResources resources;
+        State state = new State();
+        final Deque<State> stateStack = new ArrayDeque<State>();
+        Matrix ctm;
+        final Deque<Matrix> ctmStack = new ArrayDeque<Matrix>();
+        Matrix tm = new Matrix();
+        Matrix tlm = new Matrix();
+
+        TextState(PDResources resources, Matrix baseCtm) {
+            this.resources = resources;
+            this.ctm = baseCtm.clone();
         }
 
         void processToken(List<Object> tokens, int index, TextBlock block) {
@@ -349,37 +416,67 @@ public final class PDFTextSorter {
             List<COSBase> operands = operandsBefore(tokens, index);
             if ("q".equals(name)) {
                 ctmStack.push(ctm.clone());
+                stateStack.push(state.copy());
             } else if ("Q".equals(name)) {
                 if (!ctmStack.isEmpty()) {
                     ctm = ctmStack.pop();
                 }
+                if (!stateStack.isEmpty()) {
+                    state = stateStack.pop();
+                }
             } else if ("cm".equals(name)) {
                 if (operands.size() >= 6) {
-                    ctm.concatenate(new Matrix(number(operands, 0), number(operands, 1), number(operands, 2),
-                            number(operands, 3), number(operands, 4), number(operands, 5)));
+                    ctm.concatenate(new Matrix(number(operands, 0), number(operands, 1),
+                            number(operands, 2), number(operands, 3), number(operands, 4),
+                            number(operands, 5)));
                 }
             } else if ("BT".equals(name)) {
                 tm = new Matrix();
                 tlm = new Matrix();
+            } else if ("w".equals(name)) {
+                state.lineWidth = number(operands, 0);
+                state.lineWidthSet = true;
+            } else if ("g".equals(name) || "rg".equals(name) || "k".equals(name)) {
+                state.fill = raw(operands, token);
+                state.fillCs = null;
+            } else if ("cs".equals(name)) {
+                state.fillCs = raw(operands, token);
+            } else if ("sc".equals(name) || "scn".equals(name)) {
+                state.fill = join(state.fillCs, raw(operands, token));
+            } else if ("G".equals(name) || "RG".equals(name) || "K".equals(name)) {
+                state.stroke = raw(operands, token);
+                state.strokeCs = null;
+            } else if ("CS".equals(name)) {
+                state.strokeCs = raw(operands, token);
+            } else if ("SC".equals(name) || "SCN".equals(name)) {
+                state.stroke = join(state.strokeCs, raw(operands, token));
+            } else if ("gs".equals(name)) {
+                state.extGState = raw(operands, token);
             } else if ("Tf".equals(name)) {
-                fontSize = number(operands, 1);
-                if (resources != null && !operands.isEmpty() && operands.get(0) instanceof COSName) {
-                    try {
-                        font = resources.getFont((COSName) operands.get(0));
-                    } catch (IOException e) {
-                        font = null;
+                state.fontSize = number(operands, 1);
+                if (!operands.isEmpty() && operands.get(0) instanceof COSName) {
+                    state.fontName = (COSName) operands.get(0);
+                    if (resources != null) {
+                        try {
+                            state.font = resources.getFont(state.fontName);
+                        } catch (IOException e) {
+                            state.font = null;
+                        }
                     }
                 }
             } else if ("Tc".equals(name)) {
-                charSpacing = number(operands, 0);
+                state.charSpacing = number(operands, 0);
             } else if ("Tw".equals(name)) {
-                wordSpacing = number(operands, 0);
+                state.wordSpacing = number(operands, 0);
             } else if ("Tz".equals(name)) {
-                horizontalScaling = number(operands, 0) / 100f;
+                state.horizontalScalingPercent = number(operands, 0);
+                state.horizontalScaling = state.horizontalScalingPercent / 100f;
             } else if ("TL".equals(name)) {
-                leading = number(operands, 0);
+                state.leading = number(operands, 0);
+            } else if ("Tr".equals(name)) {
+                state.renderMode = (int) number(operands, 0);
             } else if ("Ts".equals(name)) {
-                rise = number(operands, 0);
+                state.rise = number(operands, 0);
             } else if ("Tm".equals(name)) {
                 if (operands.size() >= 6) {
                     tm = new Matrix(number(operands, 0), number(operands, 1), number(operands, 2),
@@ -390,7 +487,7 @@ public final class PDFTextSorter {
                 float tx = number(operands, 0);
                 float ty = number(operands, 1);
                 if ("TD".equals(name)) {
-                    leading = -ty;
+                    state.leading = -ty;
                 }
                 tlm.translate(tx, ty);
                 tm = tlm.clone();
@@ -406,8 +503,8 @@ public final class PDFTextSorter {
                     tm.translate(showRun((COSString) operands.get(0), 0f, block), 0);
                 }
             } else if ("\"".equals(name)) {
-                wordSpacing = number(operands, 0);
-                charSpacing = number(operands, 1);
+                state.wordSpacing = number(operands, 0);
+                state.charSpacing = number(operands, 1);
                 nextLine();
                 if (operands.size() >= 3 && operands.get(2) instanceof COSString) {
                     tm.translate(showRun((COSString) operands.get(2), 0f, block), 0);
@@ -419,8 +516,25 @@ public final class PDFTextSorter {
             }
         }
 
+        private static List<Object> raw(List<COSBase> operands, Object operator) {
+            List<Object> tokens = new ArrayList<Object>(operands.size() + 1);
+            tokens.addAll(operands);
+            tokens.add(operator);
+            return tokens;
+        }
+
+        private static List<Object> join(List<Object> first, List<Object> second) {
+            if (first == null) {
+                return second;
+            }
+            List<Object> tokens = new ArrayList<Object>(first.size() + second.size());
+            tokens.addAll(first);
+            tokens.addAll(second);
+            return tokens;
+        }
+
         private void nextLine() {
-            tlm.translate(0, -leading);
+            tlm.translate(0, -state.leading);
             tm = tlm.clone();
         }
 
@@ -431,7 +545,8 @@ public final class PDFTextSorter {
                 if (element instanceof COSString) {
                     offset = showRun((COSString) element, offset, block);
                 } else if (element instanceof COSNumber) {
-                    offset -= ((COSNumber) element).floatValue() / 1000f * fontSize * horizontalScaling;
+                    offset -= ((COSNumber) element).floatValue() / 1000f
+                            * state.fontSize * state.horizontalScaling;
                 }
             }
             tm.translate(offset, 0);
@@ -444,6 +559,7 @@ public final class PDFTextSorter {
         private float showRun(COSString string, float offset, TextBlock block) {
             byte[] bytes = string.getBytes();
             ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+            PDFont font = state.font;
             float ascent = 0.75f;
             float descent = -0.25f;
             if (font != null) {
@@ -469,17 +585,19 @@ public final class PDFTextSorter {
                 if (code < 0 || in.available() == remaining) {
                     break;
                 }
-                float width = 0.5f * fontSize;
+                float width = 0.5f * state.fontSize;
                 if (font != null) {
                     try {
-                        width = font.getWidth(code) / 1000f * fontSize;
+                        width = font.getWidth(code) / 1000f * state.fontSize;
                     } catch (IOException e) {
                         // keep the fallback width
                     }
                 }
-                float advance = (width + charSpacing + (code == 32 ? wordSpacing : 0f)) * horizontalScaling;
+                float advance = (width + state.charSpacing
+                        + (code == 32 ? state.wordSpacing : 0f)) * state.horizontalScaling;
                 if (block != null) {
-                    addGlyphBox(block, position, offset, offset + width * horizontalScaling, ascent, descent);
+                    addGlyphBox(block, position, offset, offset + width * state.horizontalScaling,
+                            ascent, descent);
                     if (font != null) {
                         try {
                             String unicode = font.toUnicode(code);
@@ -498,8 +616,8 @@ public final class PDFTextSorter {
 
         private void addGlyphBox(TextBlock block, Matrix position, float x0, float x1,
                                  float ascent, float descent) {
-            float y0 = rise + descent * fontSize;
-            float y1 = rise + ascent * fontSize;
+            float y0 = state.rise + descent * state.fontSize;
+            float y1 = state.rise + ascent * state.fontSize;
             Point2D.Float a = position.transformPoint(x0, y0);
             Point2D.Float b = position.transformPoint(x1, y0);
             Point2D.Float c = position.transformPoint(x0, y1);
@@ -507,16 +625,102 @@ public final class PDFTextSorter {
             block.add(a.x, a.y, b.x, b.y);
             block.add(c.x, c.y, d.x, d.y);
         }
+    }
 
-        private static List<COSBase> operandsBefore(List<Object> tokens, int index) {
-            List<COSBase> operands = new ArrayList<COSBase>();
-            int i = index - 1;
-            while (i >= 0 && !(tokens.get(i) instanceof Operator)) {
-                operands.add(0, (COSBase) tokens.get(i));
-                i--;
+    // ------------------------------------------------------------------
+    // Reordering
+    // ------------------------------------------------------------------
+
+    /**
+     * Replaces every block by a self-contained q ... Q snippet holding the block
+     * that should now be at that slot. Unmoved blocks are copied verbatim.
+     */
+    private static List<Object> reorderTokens(List<Object> tokens, List<TextBlock> blocks,
+                                              int[] boxOfBlock) {
+        List<Integer> matched = new ArrayList<Integer>();
+        for (int i = 0; i < blocks.size(); i++) {
+            if (boxOfBlock[i] >= 0) {
+                matched.add(i);
             }
-            return operands;
         }
+        Collections.sort(matched, new Comparator<Integer>() {
+            @Override
+            public int compare(Integer a, Integer b) {
+                return Integer.compare(boxOfBlock[a], boxOfBlock[b]);
+            }
+        });
+        TextBlock[] newOrder = new TextBlock[blocks.size()];
+        int next = 0;
+        for (int i = 0; i < blocks.size(); i++) {
+            if (boxOfBlock[i] >= 0) {
+                newOrder[i] = blocks.get(matched.get(next++));
+            } else {
+                newOrder[i] = blocks.get(i);
+            }
+        }
+
+        List<Object> out = new ArrayList<Object>(tokens.size() + blocks.size() * 16);
+        int cursor = 0;
+        for (int slot = 0; slot < blocks.size(); slot++) {
+            TextBlock original = blocks.get(slot);
+            while (cursor < original.start) {
+                out.add(tokens.get(cursor++));
+            }
+            TextBlock source = newOrder[slot];
+            if (source == original) {
+                for (int t = original.start; t < original.end; t++) {
+                    out.add(tokens.get(t));
+                }
+            } else {
+                appendBlockSnippet(out, tokens, source, original.ctm);
+            }
+            cursor = original.end;
+        }
+        while (cursor < tokens.size()) {
+            out.add(tokens.get(cursor++));
+        }
+        return out;
+    }
+
+    private static void appendBlockSnippet(List<Object> out, List<Object> tokens,
+                                           TextBlock block, Matrix slotCtm) {
+        out.add(Operator.getOperator("q"));
+        // A cm operator applies its matrix as M * CTM, so to end up with the
+        // source CTM: M = sourceCtm * inverse(slotCtm).
+        Matrix compensation = block.ctm.multiply(invert(slotCtm));
+        out.add(new COSFloat(compensation.getValue(0, 0)));
+        out.add(new COSFloat(compensation.getValue(0, 1)));
+        out.add(new COSFloat(compensation.getValue(1, 0)));
+        out.add(new COSFloat(compensation.getValue(1, 1)));
+        out.add(new COSFloat(compensation.getValue(2, 0)));
+        out.add(new COSFloat(compensation.getValue(2, 1)));
+        out.add(Operator.getOperator("cm"));
+        block.state.appendTo(out);
+        for (int t = block.start; t < block.end; t++) {
+            out.add(tokens.get(t));
+        }
+        out.add(Operator.getOperator("Q"));
+    }
+
+    /** Inverse of the affine matrix represented by {@code m}. */
+    private static Matrix invert(Matrix m) {
+        float a = m.getValue(0, 0);
+        float b = m.getValue(0, 1);
+        float c = m.getValue(1, 0);
+        float d = m.getValue(1, 1);
+        float e = m.getValue(2, 0);
+        float f = m.getValue(2, 1);
+        float det = a * d - b * c;
+        if (Math.abs(det) < 1e-9f) {
+            return new Matrix();
+        }
+        float ia = d / det;
+        float ib = -b / det;
+        float ic = -c / det;
+        float id = a / det;
+        float ie = (c * f - d * e) / det;
+        float iff = (b * e - a * f) / det;
+        return new Matrix(ia, ib, ic, id, ie, iff);
     }
 
     // ------------------------------------------------------------------
@@ -575,6 +779,90 @@ public final class PDFTextSorter {
     }
 
     /**
+     * Accepts the box list in the shapes callers actually use:
+     * <ul>
+     * <li>one "left,top,width,height" string per box,</li>
+     * <li>a flat list of numbers, four per box,</li>
+     * <li>one array or list of four numbers per box.</li>
+     * </ul>
+     */
+    private static List<String> normalizeBoxes(List<?> items) {
+        List<String> result = new ArrayList<String>();
+        if (items == null) {
+            return result;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            Object item = items.get(i);
+            Float single = singleNumber(item);
+            if (single != null) {
+                if (i + 3 < items.size()) {
+                    Float b = singleNumber(items.get(i + 1));
+                    Float c = singleNumber(items.get(i + 2));
+                    Float d = singleNumber(items.get(i + 3));
+                    if (b != null && c != null && d != null) {
+                        result.add(single + "," + b + "," + c + "," + d);
+                        i += 3;
+                    }
+                }
+                continue;
+            }
+            float[] four = fourNumbers(item);
+            if (four != null) {
+                result.add(four[0] + "," + four[1] + "," + four[2] + "," + four[3]);
+            } else if (item instanceof String && parseBox((String) item) != null) {
+                result.add((String) item);
+            } else if (item != null) {
+                System.out.println("SortTextByBoxes: ignoring box entry: " + item);
+            }
+        }
+        return result;
+    }
+
+    private static Float singleNumber(Object item) {
+        if (item instanceof Number) {
+            return ((Number) item).floatValue();
+        }
+        if (item instanceof String) {
+            try {
+                return Float.parseFloat(((String) item).trim());
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static float[] fourNumbers(Object item) {
+        if (item == null) {
+            return null;
+        }
+        if (item.getClass().isArray() && java.lang.reflect.Array.getLength(item) == 4) {
+            float[] values = new float[4];
+            for (int i = 0; i < 4; i++) {
+                Float number = singleNumber(java.lang.reflect.Array.get(item, i));
+                if (number == null) {
+                    return null;
+                }
+                values[i] = number;
+            }
+            return values;
+        }
+        if (item instanceof List && ((List<?>) item).size() == 4) {
+            List<?> list = (List<?>) item;
+            float[] values = new float[4];
+            for (int i = 0; i < 4; i++) {
+                Float number = singleNumber(list.get(i));
+                if (number == null) {
+                    return null;
+                }
+                values[i] = number;
+            }
+            return values;
+        }
+        return null;
+    }
+
+    /**
      * Converts a point expressed in the displayed (rotated) page, origin at the
      * top-left corner, into PDF user space.
      */
@@ -595,14 +883,57 @@ public final class PDFTextSorter {
         }
     }
 
+    private static Point2D.Float userToDisplay(float x, float y, PDRectangle frame, int rotation) {
+        float w = frame.getWidth();
+        float h = frame.getHeight();
+        float llx = frame.getLowerLeftX();
+        float lly = frame.getLowerLeftY();
+        switch (rotation) {
+            case 90:
+                return new Point2D.Float(y - lly, x - llx);
+            case 180:
+                return new Point2D.Float(llx + w - x, y - lly);
+            case 270:
+                return new Point2D.Float(lly + h - y, llx + w - x);
+            default:
+                return new Point2D.Float(x - llx, lly + h - y);
+        }
+    }
+
+    private static String formatBox(PDPage page, TextBlock block) {
+        PDRectangle frame = page.getCropBox();
+        int rotation = ((page.getRotation() % 360) + 360) % 360;
+        float width = (rotation == 90 || rotation == 270) ? frame.getHeight() : frame.getWidth();
+        float height = (rotation == 90 || rotation == 270) ? frame.getWidth() : frame.getHeight();
+        Point2D.Float p1 = userToDisplay(block.bbox[0], block.bbox[1], frame, rotation);
+        Point2D.Float p2 = userToDisplay(block.bbox[2], block.bbox[3], frame, rotation);
+        float left = Math.min(p1.x, p2.x) / width;
+        float top = Math.min(p1.y, p2.y) / height;
+        float w = Math.abs(p2.x - p1.x) / width;
+        float h = Math.abs(p2.y - p1.y) / height;
+        return String.format("[%.4f, %.4f, %.4f, %.4f]", left, top, w, h);
+    }
+
+    private static void printBlocks(PDPage page, List<Scope> scopes, int[] boxOfBlock) {
+        int index = 0;
+        for (Scope scope : scopes) {
+            for (TextBlock block : scope.blocks) {
+                System.out.println("  " + (scope.page != null ? "page" : "form") + " block "
+                        + index + " bbox=" + formatBox(page, block) + " \"" + block.text + "\""
+                        + (boxOfBlock[index] >= 0 ? " -> box " + boxOfBlock[index] : " -> unmatched"));
+                index++;
+            }
+        }
+    }
+
     /**
      * Returns for every text block the index of the box it matched, or -1.
      * Each box and each block is used at most once.
      */
     private static int[] match(List<Rectangle2D.Float> boxes, List<TextBlock> blocks) {
-        int[] boxOfGroup = new int[blocks.size()];
-        for (int i = 0; i < boxOfGroup.length; i++) {
-            boxOfGroup[i] = -1;
+        int[] boxOfBlock = new int[blocks.size()];
+        for (int i = 0; i < boxOfBlock.length; i++) {
+            boxOfBlock[i] = -1;
         }
         List<double[]> candidates = new ArrayList<double[]>();
         for (int b = 0; b < boxes.size(); b++) {
@@ -638,10 +969,10 @@ public final class PDFTextSorter {
             if (!usedBox[b] && !usedBlock[g]) {
                 usedBox[b] = true;
                 usedBlock[g] = true;
-                boxOfGroup[g] = b;
+                boxOfBlock[g] = b;
             }
         }
-        return boxOfGroup;
+        return boxOfBlock;
     }
 
     private static double score(Rectangle2D.Float box, Rectangle2D.Float block) {
@@ -666,22 +997,34 @@ public final class PDFTextSorter {
     }
 
     // ------------------------------------------------------------------
-    // Writing the new content stream
+    // Writing back
     // ------------------------------------------------------------------
 
-    private static void writePageContents(PDDocument document, PDPage page, List<Object> tokens)
-            throws IOException {
+    private static byte[] serialize(List<Object> tokens) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         ContentStreamWriter writer = new ContentStreamWriter(buffer);
         writer.writeTokens(tokens);
+        return buffer.toByteArray();
+    }
 
+    private static void writePageContents(PDDocument document, PDPage page, List<Object> tokens)
+            throws IOException {
         PDStream stream = new PDStream(document);
         OutputStream out = stream.createOutputStream(COSName.FLATE_DECODE);
         try {
-            out.write(buffer.toByteArray());
+            out.write(serialize(tokens));
         } finally {
             out.close();
         }
         page.setContents(stream);
+    }
+
+    private static void writeStreamContents(COSStream stream, List<Object> tokens) throws IOException {
+        OutputStream out = stream.createOutputStream(COSName.FLATE_DECODE);
+        try {
+            out.write(serialize(tokens));
+        } finally {
+            out.close();
+        }
     }
 }

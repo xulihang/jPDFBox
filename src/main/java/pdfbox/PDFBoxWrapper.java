@@ -88,14 +88,16 @@ public class PDFBoxWrapper {
 	 * order of the given text boxes.
 	 *
 	 * @param pageNum 1-based page number
-	 * @param boxes text boxes in reading order. Each entry is
-	 *              "left,top,width,height", normalized to the page size (0..1),
-	 *              with the origin at the top-left corner of the page.
+	 * @param boxes text boxes in reading order. Accepted shapes: one
+	 *              "left,top,width,height" string per box, a flat list of
+	 *              numbers (four per box), or one array/list of four numbers
+	 *              per box. Coordinates are normalized to the page size
+	 *              (0..1), with the origin at the top-left corner of the page.
 	 * @return number of text blocks matched to a box and reordered
 	 */
 	public int SortTextByBoxes(int pageNum, anywheresoftware.b4a.objects.collections.List boxes)
 			throws IOException {
-		return PDFTextSorter.sortPage(document, pageNum, toBoxList(boxes), true);
+		return PDFTextSorter.sortPage(document, pageNum, unwrapBoxes(boxes), true);
 	}
 
 	/**
@@ -105,19 +107,18 @@ public class PDFBoxWrapper {
 	 */
 	public int SortTextByBoxesInPoints(int pageNum, anywheresoftware.b4a.objects.collections.List boxes)
 			throws IOException {
-		return PDFTextSorter.sortPage(document, pageNum, toBoxList(boxes), false);
+		return PDFTextSorter.sortPage(document, pageNum, unwrapBoxes(boxes), false);
 	}
 
-	private static List<String> toBoxList(anywheresoftware.b4a.objects.collections.List boxes) {
-		List<String> result = new ArrayList<String>();
+	private static List<?> unwrapBoxes(anywheresoftware.b4a.objects.collections.List boxes) {
 		if (boxes == null) {
-			return result;
+			return new ArrayList<Object>();
 		}
-		for (int i = 0; i < boxes.getSize(); i++) {
-			Object item = boxes.Get(i);
-			result.add(item == null ? null : String.valueOf(item));
+		Object object = boxes.getObject();
+		if (object instanceof List) {
+			return (List<?>) object;
 		}
-		return result;
+		return new ArrayList<Object>();
 	}
 
 	public void Close() throws IOException{
