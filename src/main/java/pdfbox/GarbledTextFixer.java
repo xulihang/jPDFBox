@@ -298,9 +298,11 @@ public final class GarbledTextFixer {
             }
             for (FontStat f : fonts) {
                 if (f.isGarbled()) {
-                    sb.append(String.format("%s  codes=%d mapped=%d low=%d%s%n",
+                    String hint = ReferenceFonts.suggest(f.getBaseFont());
+                    sb.append(String.format("%s  codes=%d mapped=%d low=%d%s%s%n",
                             f.getBaseFont(), f.getUsedCodes(), f.getMappedCodes(),
-                            f.getLowConfidence(), f.isRepaired() ? "" : "  (NOT REPAIRED)"));
+                            f.getLowConfidence(), f.isRepaired() ? "" : "  (NOT REPAIRED)",
+                            hint != null ? "  best reference font: " + hint : ""));
                 }
             }
             if (!lowConfidenceDetails.isEmpty()) {
@@ -385,6 +387,56 @@ public final class GarbledTextFixer {
         }
     }
 
+    /**
+     * Lists the fonts of the document without changing it: how many codes each
+     * font uses and how many of them already have a usable Unicode mapping.
+     */
+    public static Result scan(PDDocument document) throws IOException {
+        Logger.getLogger("org.apache.pdfbox.pdmodel.font").setLevel(Level.SEVERE);
+        Result result = new Result();
+        Map<COSDictionary, FontInfo> fontMap = new IdentityHashMap<COSDictionary, FontInfo>();
+        collectFonts(document, fontMap);
+        collectUsage(document, fontMap, result);
+        for (FontInfo info : fontMap.values()) {
+            result.fontsScanned++;
+            FontStat stat = new FontStat(info.baseFont, info.fontKey);
+            stat.usedCodes = info.usedCodes.size();
+            result.codesUsed += info.usedCodes.size();
+            if (!info.usedCodes.isEmpty()) {
+                info.garbled = isGarbled(info);
+                stat.garbled = info.garbled;
+                if (info.garbled) {
+                    result.fontsGarbled++;
+                }
+            }
+            result.fonts.add(stat);
+        }
+        fillMappedCounts(fontMap, result);
+        result.millis = 0;
+        return result;
+    }
+
+    /** Sets mappedCodes for the garbled fonts in the stats, before any repair. */
+    private static void fillMappedCounts(Map<COSDictionary, FontInfo> fontMap, Result result) {
+        Map<String, FontStat> byKey = new HashMap<String, FontStat>();
+        for (FontStat s : result.fonts) {
+            byKey.put(s.getFontKey(), s);
+        }
+        for (FontInfo info : fontMap.values()) {
+            FontStat stat = byKey.get(info.fontKey);
+            if (stat == null || !stat.garbled) {
+                continue;
+            }
+            int mapped = 0;
+            for (int code : info.usedCodes) {
+                if (isValidUnicode(safeToUnicode(info.font, code))) {
+                    mapped++;
+                }
+            }
+            stat.mappedCodes = mapped;
+        }
+    }
+
     // ------------------------------------------------------------------
     // Main entry point
     // ------------------------------------------------------------------
@@ -423,6 +475,7 @@ public final class GarbledTextFixer {
             result.messages.add("No font with missing Unicode mappings was found.");
             return result;
         }
+        fillMappedCounts(fontMap, result);
 
         List<GlyphReferenceIndex.RefFont> banks = loadReferenceBanks(options, result);
         if (banks.isEmpty()) {
@@ -691,7 +744,7 @@ public final class GarbledTextFixer {
         }
     }
 
-    static boolean isValidUnicode(String s) {
+    public static boolean isValidUnicode(String s) {
         if (s == null || s.isEmpty()) {
             return false;
         }

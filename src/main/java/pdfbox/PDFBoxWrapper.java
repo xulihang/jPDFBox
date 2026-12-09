@@ -122,6 +122,32 @@ public class PDFBoxWrapper {
 	}
 
 	/**
+	 * Lists the fonts used by the document, in page order, with the number of
+	 * codes that are mapped and a hint about which reference font to look for.
+	 * Use it to choose the referenceFontPaths passed to RepairGarbledText.
+	 *
+	 * @return a human readable, line separated summary
+	 */
+	public String GetFontReport() throws IOException {
+		return FontLister.report(document);
+	}
+
+	/**
+	 * Returns the distinct font names without the subset prefix, e.g.
+	 * "FzBookMaker2DlFont2" or "SSJ-PK7482000150f-Identity-H", so the caller can
+	 * match them against the font files they own.
+	 */
+	public List<String> GetEmbeddedFontNames() throws IOException {
+		List<String> names = new ArrayList<String>();
+		for (FontLister.Entry entry : FontLister.list(document)) {
+			if (!names.contains(entry.getName())) {
+				names.add(entry.getName());
+			}
+		}
+		return names;
+	}
+
+	/**
 	 * Repairs fonts whose text copies as garbage because they have no usable
 	 * Unicode mapping. Glyphs are identified by matching their shapes against
 	 * reference fonts, and the result is written back as ToUnicode maps. The
