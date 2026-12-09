@@ -109,7 +109,7 @@ final class GlyphReferenceIndex {
         for (int b1 = 0xa1; b1 <= 0xf7; b1++) {
             for (int b2 = 0xa1; b2 <= 0xfe; b2++) {
                 String s = new String(new byte[]{(byte) b1, (byte) b2}, gb);
-                if (s.length() == 1 && s.charAt(0) != '�') {
+                if (s.length() == 1 && s.charAt(0) != '\uFFFD') {
                     set.add((int) s.charAt(0));
                 }
             }
@@ -208,7 +208,9 @@ final class GlyphReferenceIndex {
         int bestScore = -1;
         for (Font f : fonts) {
             int score = 0;
-            for (char ch : "中华人民共和国压力容器".toCharArray()) {
+            // Representative Simplified Chinese characters
+            String probe = "\u4E2D\u534E\u4EBA\u6C11\u5171\u548C\u56FD\u538B\u529B\u5BB9\u5668";
+            for (char ch : probe.toCharArray()) {
                 if (f.canDisplay(ch)) {
                     score++;
                 }

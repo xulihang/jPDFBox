@@ -748,7 +748,8 @@ public final class GarbledTextFixer {
         if (s == null || s.isEmpty()) {
             return false;
         }
-        if (s.indexOf('�') >= 0) {
+        // U+FFFD REPLACEMENT CHARACTER
+        if (s.indexOf('\uFFFD') >= 0) {
             return false;
         }
         if (s.startsWith("/")) {
@@ -763,7 +764,8 @@ public final class GarbledTextFixer {
             if (Character.isISOControl(c) && c != ' ' && c != '\t' && c != '\n' && c != '\r') {
                 return false;
             }
-            if (c >= '' && c <= '') {
+            // Private Use Area
+            if (c >= '\uE000' && c <= '\uF8FF') {
                 return false;
             }
         }
@@ -1297,25 +1299,25 @@ public final class GarbledTextFixer {
                     return 'I';
                 }
                 break;
-            case '·':
+            case '\u00B7':
             case '.':
                 if (digit) {
                     return '.';
                 }
                 break;
-            case '°':
-            case '。':
-            case '○':
+            case '\u00B0':
+            case '\u3002':
+            case '\u25CB':
                 if (isCjk(prev) || isCjk(next)) {
-                    return '。';
+                    return '\u3002';
                 }
                 if (isDigit(prev)) {
-                    return '°';
+                    return '\u00B0';
                 }
                 break;
             case 'C':
             case 'c':
-                if ((next == ')' || next == '）') && !Character.isLetter(prev)) {
+                if ((next == ')' || next == '\uFF09') && !Character.isLetter(prev)) {
                     return 'c';
                 }
                 break;
@@ -1483,7 +1485,7 @@ public final class GarbledTextFixer {
             return '0';
         }
         if ((ch == ']' || ch == 'l' || ch == 'I' || ch == '|'
-                || ch == 'i' || ch == 'ı')
+                || ch == 'i' || ch == '\u0131')
                 && (isDigit(prev) || isDigit(next))) {
             return '1';
         }
@@ -1498,42 +1500,42 @@ public final class GarbledTextFixer {
     private static char lookalikeAscii(char ch) {
         switch (ch) {
             // Cyrillic
-            case 'А': return 'A';
-            case 'В': return 'B';
-            case 'С': return 'C';
-            case 'Е': return 'E';
-            case 'Н': return 'H';
-            case 'І': return 'I';
-            case 'К': return 'K';
-            case 'М': return 'M';
-            case 'О': return 'O';
-            case 'Р': return 'P';
-            case 'Ѕ': return 'S';
-            case 'Т': return 'T';
-            case 'Х': return 'X';
-            case 'У': return 'Y';
-            case 'а': return 'a';
-            case 'е': return 'e';
-            case 'о': return 'o';
-            case 'р': return 'p';
-            case 'с': return 'c';
-            case 'у': return 'y';
-            case 'х': return 'x';
+            case '\u0410': return 'A';
+            case '\u0412': return 'B';
+            case '\u0421': return 'C';
+            case '\u0415': return 'E';
+            case '\u041D': return 'H';
+            case '\u0406': return 'I';
+            case '\u041A': return 'K';
+            case '\u041C': return 'M';
+            case '\u041E': return 'O';
+            case '\u0420': return 'P';
+            case '\u0405': return 'S';
+            case '\u0422': return 'T';
+            case '\u0425': return 'X';
+            case '\u0423': return 'Y';
+            case '\u0430': return 'a';
+            case '\u0435': return 'e';
+            case '\u043E': return 'o';
+            case '\u0440': return 'p';
+            case '\u0441': return 'c';
+            case '\u0443': return 'y';
+            case '\u0445': return 'x';
             // Greek capitals that are drawn like Latin capitals
-            case 'Α': return 'A';
-            case 'Β': return 'B';
-            case 'Ε': return 'E';
-            case 'Ζ': return 'Z';
-            case 'Η': return 'H';
-            case 'Ι': return 'I';
-            case 'Κ': return 'K';
-            case 'Μ': return 'M';
-            case 'Ν': return 'N';
-            case 'Ο': return 'O';
-            case 'Ρ': return 'P';
-            case 'Τ': return 'T';
-            case 'Υ': return 'Y';
-            case 'Χ': return 'X';
+            case '\u0391': return 'A';
+            case '\u0392': return 'B';
+            case '\u0395': return 'E';
+            case '\u0396': return 'Z';
+            case '\u0397': return 'H';
+            case '\u0399': return 'I';
+            case '\u039A': return 'K';
+            case '\u039C': return 'M';
+            case '\u039D': return 'N';
+            case '\u039F': return 'O';
+            case '\u03A1': return 'P';
+            case '\u03A4': return 'T';
+            case '\u03A5': return 'Y';
+            case '\u03A7': return 'X';
             default:
                 return 0;
         }

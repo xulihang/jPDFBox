@@ -7,7 +7,7 @@ import java.util.Locale;
  * PDF. Used by the repair report so that the caller knows which font file to
  * look for before calling {@link GarbledTextFixer}.
  *
- * <p>Chinese typesetting programs (方正书版, 排版软件) usually embed a subset
+ * <p>Chinese typesetting programs (Founder BookMaker) usually embed a subset
  * whose PostScript name still carries the original family or product code, so
  * the hint is derived from that name.</p>
  */
@@ -29,14 +29,14 @@ public final class ReferenceFonts {
         String lower = name.toLowerCase(Locale.ROOT);
         String upper = name.toUpperCase(Locale.ROOT);
 
-        // 方正书版 (Founder BookMaker): every style name contains "BookMaker",
-        // the style itself is lost, but 方正书宋 (FZSSJW) is the usual body font.
+        // Founder BookMaker: every style name contains "BookMaker",
+        // the style itself is lost, but FZSSJW (ShuSong) is the usual body font.
         if (lower.contains("bookmaker")) {
             return "FZSSJW.TTF";
         }
-        // 方正 fonts keep their product code in the PostScript name and the file
-        // is named after it: FZSSJW.TTF = 书宋简, FZFSB.TTF = 仿宋,
-        // FZHTJW.TTF = 黑体简, FZKTJW.TTF = 楷体简, FZBSJW.TTF = 报宋简 ...
+        // Founder fonts keep their product code in the PostScript name and the file
+        // is named after it: FZSSJW.TTF = ShuSong, FZFSB.TTF = FangSong,
+        // FZHTJW.TTF = HeiTi, FZKTJW.TTF = KaiTi, FZBSJW.TTF = BaoSong ...
         if (upper.matches("FZ[A-Z]{4}.*")) {
             return upper.substring(0, 6) + ".TTF";
         }

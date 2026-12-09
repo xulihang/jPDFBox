@@ -16,7 +16,7 @@ import org.apache.pdfbox.pdmodel.PDDocument;
  * identified by comparing their shapes with a reference font.  A document made
  * by a Chinese typesetting program is usually best repaired with a font of the
  * same family, so the embedded font names are reported together with a hint
- * such as {@code FZSSJW.TTF} for the 方正书版 {@code FzBookMaker} subsets.</p>
+ * such as {@code FZSSJW.TTF} for the Founder BookMaker {@code FzBookMaker} subsets.</p>
  *
  * <pre>
  * PDFBoxWrapper wrapper = new PDFBoxWrapper();
