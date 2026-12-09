@@ -19,6 +19,7 @@ import org.apache.pdfbox.contentstream.operator.Operator;
 import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSBase;
 import org.apache.pdfbox.cos.COSFloat;
+import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.cos.COSNumber;
 import org.apache.pdfbox.cos.COSStream;
@@ -351,7 +352,7 @@ public final class PDFTextSorter {
             out.add(Operator.getOperator("Tz"));
             out.add(new COSFloat(leading));
             out.add(Operator.getOperator("TL"));
-            out.add(new COSFloat(renderMode));
+            out.add(COSInteger.get(renderMode));
             out.add(Operator.getOperator("Tr"));
             out.add(new COSFloat(rise));
             out.add(Operator.getOperator("Ts"));
