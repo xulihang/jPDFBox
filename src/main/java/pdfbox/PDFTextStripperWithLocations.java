@@ -28,6 +28,12 @@ public class PDFTextStripperWithLocations
                 Y=firstPosition.getYDirAdj();
                 width=lastPosition.getXDirAdj() + lastPosition.getWidthDirAdj() - X;
                 height=lastPosition.getYDirAdj() + lastPosition.getHeightDir() - Y;
+                if (height < 0.05f) {
+                    // Some embedded fonts (e.g. FzBookMaker subsets) declare a
+                    // degenerate FontBBox/Ascent, so PDFBox reports ~0 height.
+                    float size = firstPosition.getFontSizeInPt();
+                    height = size > 0 ? size : 1f;
+                }
                 X=X/PageWidth;
                 Y=Y/PageHeight;
                 width=width/PageWidth;
@@ -95,6 +101,15 @@ public class PDFTextStripperWithLocations
 	                    float width,height;
 	                    width=maxX-minX;
 	                    height=maxY-minY;
+	                    if (height < 0.05f) {
+	                    	// Some embedded fonts (e.g. FzBookMaker subsets) declare
+	                    	// a degenerate FontBBox/Ascent, so PDFBox reports ~0 height.
+	                    	float size = 0;
+	                    	for (TextPosition pos : textPositions) {
+	                    		size = Math.max(size, pos.getFontSizeInPt());
+	                    	}
+	                    	height = size > 0 ? size : 1f;
+	                    }
 	                    if (direction != 0) {
 	                    	minY = minY + height;
 	                    }
