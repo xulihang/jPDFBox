@@ -25,7 +25,12 @@ public class FixGarbledText {
         GarbledTextFixer.Options options = new GarbledTextFixer.Options()
                 .setVerbose(true)
                 .setMaxReferenceFonts(12);
+        boolean force = false;
         for (int i = 2; i < args.length; i++) {
+            if ("--force".equals(args[i])) {
+                force = true;
+                continue;
+            }
             File f = new File(args[i]);
             if (f.getName().toLowerCase().endsWith(".txt")) {
                 options.loadOverrides(f);
@@ -36,6 +41,7 @@ public class FixGarbledText {
             }
         }
 
+        options.setForceRepair(force);
         long t0 = System.currentTimeMillis();
         GarbledTextFixer.Result result = GarbledTextFixer.repairFile(input, output, options);
         System.out.println(result.toText());

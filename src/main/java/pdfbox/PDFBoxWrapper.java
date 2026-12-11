@@ -160,10 +160,44 @@ public class PDFBoxWrapper {
 	 * @return a human readable repair report
 	 */
 	public String RepairGarbledText(String outputPath, String referenceFontPaths) throws IOException {
+		return repairToFile(outputPath, referenceFontPaths, null, false);
+	}
+
+	/**
+	 * Same as {@link #RepairGarbledText(String, String)} but also applies a
+	 * correction dictionary produced from a previous report. This is the mode
+	 * that gives the best result for a known document.
+	 */
+	public String RepairGarbledTextWithOverrides(String outputPath, String referenceFontPaths,
+			String overridesPath) throws IOException {
+		return repairToFile(outputPath, referenceFontPaths, overridesPath, false);
+	}
+
+	/**
+	 * Rebuilds ToUnicode even for fonts that already contain a ToUnicode table.
+	 * Use it for PDFs whose ToUnicode table exists but maps the glyphs to wrong
+	 * characters.
+	 */
+	public String RepairGarbledTextForce(String outputPath, String referenceFontPaths) throws IOException {
+		return repairToFile(outputPath, referenceFontPaths, null, true);
+	}
+
+	/** Force rebuild plus a correction dictionary. */
+	public String RepairGarbledTextForceWithOverrides(String outputPath, String referenceFontPaths,
+			String overridesPath) throws IOException {
+		return repairToFile(outputPath, referenceFontPaths, overridesPath, true);
+	}
+
+	private String repairToFile(String outputPath, String referenceFontPaths,
+			String overridesPath, boolean force) throws IOException {
 		GarbledTextFixer.Options options = new GarbledTextFixer.Options();
 		for (File font : GarbledTextFixer.parseFontPaths(referenceFontPaths)) {
 			options.addReferenceFont(font);
 		}
+		if (overridesPath != null && !overridesPath.isEmpty()) {
+			options.loadOverrides(new File(overridesPath));
+		}
+		options.setForceRepair(force);
 		GarbledTextFixer.Result result = GarbledTextFixer.repair(document, options);
 		document.save(outputPath);
 		return result.toText();

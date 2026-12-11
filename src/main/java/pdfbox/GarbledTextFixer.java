@@ -80,6 +80,7 @@ public final class GarbledTextFixer {
         private double minMargin = 0.0;
         private boolean preferAscii = true;
         private boolean useContext = true;
+        private boolean forceRepair = false;
         private boolean verbose = false;
         private File cacheDir = new File(System.getProperty("user.home"), ".jpdfbox/glyphcache");
 
@@ -174,6 +175,16 @@ public final class GarbledTextFixer {
 
         public Options setUseContext(boolean value) {
             this.useContext = value;
+            return this;
+        }
+
+        /**
+         * Rebuild the ToUnicode map of every font even when the font already
+         * has one. Useful for PDFs whose ToUnicode table exists but maps the
+         * glyphs to wrong characters.
+         */
+        public Options setForceRepair(boolean value) {
+            this.forceRepair = value;
             return this;
         }
 
@@ -330,6 +341,7 @@ public final class GarbledTextFixer {
         final Set<Integer> blankCodes = new LinkedHashSet<Integer>();
         boolean garbled;
         boolean likelyCjk;
+        boolean forceRepair;
 
         FontInfo(PDFont font, String baseFont, String fontKey) {
             this.font = font;
@@ -403,6 +415,7 @@ public final class GarbledTextFixer {
             stat.usedCodes = info.usedCodes.size();
             result.codesUsed += info.usedCodes.size();
             if (!info.usedCodes.isEmpty()) {
+                info.forceRepair = false;
                 info.garbled = isGarbled(info);
                 stat.garbled = info.garbled;
                 if (info.garbled) {
@@ -461,7 +474,8 @@ public final class GarbledTextFixer {
             stat.usedCodes = info.usedCodes.size();
             result.codesUsed += info.usedCodes.size();
             if (!info.usedCodes.isEmpty()) {
-                info.garbled = isGarbled(info);
+                info.forceRepair = options.forceRepair;
+                info.garbled = options.forceRepair || isGarbled(info);
                 stat.garbled = info.garbled;
                 if (info.garbled) {
                     broken.add(info);
@@ -1249,9 +1263,11 @@ public final class GarbledTextFixer {
                 return m.unicode.charAt(0);
             }
         }
-        String existing = safeToUnicode(info.font, code);
-        if (isValidUnicode(existing) && !existing.isEmpty()) {
-            return existing.charAt(0);
+        if (!info.forceRepair) {
+            String existing = safeToUnicode(info.font, code);
+            if (isValidUnicode(existing) && !existing.isEmpty()) {
+                return existing.charAt(0);
+            }
         }
         if (broken.contains(info) && info.blankCodes.contains(code)) {
             return ' ';
@@ -1557,10 +1573,14 @@ public final class GarbledTextFixer {
                     info.finalMap.put(code, m.unicode);
                     continue;
                 }
-                String existing = safeToUnicode(info.font, code);
-                if (isValidUnicode(existing) && !existing.isEmpty()) {
-                    info.finalMap.put(code, existing);
-                } else if (info.blankCodes.contains(code)) {
+                if (!info.forceRepair) {
+                    String existing = safeToUnicode(info.font, code);
+                    if (isValidUnicode(existing) && !existing.isEmpty()) {
+                        info.finalMap.put(code, existing);
+                        continue;
+                    }
+                }
+                if (info.blankCodes.contains(code)) {
                     info.finalMap.put(code, " ");
                 }
             }
