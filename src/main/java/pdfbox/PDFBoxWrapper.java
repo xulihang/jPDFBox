@@ -133,6 +133,14 @@ public class PDFBoxWrapper {
 	}
 
 	/**
+	 * Returns true when the document contains text that copies as garbage and
+	 * should be processed with RepairGarbledText / RepairGarbledTextForce.
+	 */
+	public boolean NeedsGarbledTextRepair() throws IOException {
+		return GarbledTextFixer.needsRepair(document);
+	}
+
+	/**
 	 * Returns the distinct font names without the subset prefix, e.g.
 	 * "FzBookMaker2DlFont2" or "SSJ-PK7482000150f-Identity-H", so the caller can
 	 * match them against the font files they own.

@@ -169,7 +169,11 @@ public final class FontLister {
             if (used > 0) {
                 sb.append(" codes=").append(used).append(" mapped=").append(mapped)
                         .append(" low=").append(low);
-                if (mapped < used) {
+                boolean anyGarbled = false;
+                for (Entry e : group.getValue()) {
+                    anyGarbled |= e.isGarbled();
+                }
+                if (anyGarbled) {
                     sb.append("  GARBLED");
                 }
             } else {

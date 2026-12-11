@@ -18,6 +18,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -262,6 +264,33 @@ public final class GarbledTextFixer {
             return fontsGarbled;
         }
 
+        /**
+         * True when enough fonts/codes are broken that running the repair is
+         * worthwhile. A handful of decorative fonts without Unicode text does
+         * not make an otherwise readable document "garbled".
+         */
+        public boolean needsRepair() {
+            int withText = 0;
+            int totalCodes = 0;
+            int garbledFonts = 0;
+            int garbledCodes = 0;
+            for (FontStat s : fonts) {
+                if (s.usedCodes > 0) {
+                    withText++;
+                    totalCodes += s.usedCodes;
+                }
+                if (s.garbled) {
+                    garbledFonts++;
+                    garbledCodes += s.usedCodes;
+                }
+            }
+            if (totalCodes == 0) {
+                return false;
+            }
+            return garbledCodes >= Math.max(5, (int) Math.ceil(totalCodes * 0.05))
+                    || garbledFonts >= Math.max(2, (int) Math.ceil(withText * 0.25));
+        }
+
         public int getFontsRepaired() {
             return fontsRepaired;
         }
@@ -342,6 +371,8 @@ public final class GarbledTextFixer {
         boolean garbled;
         boolean likelyCjk;
         boolean forceRepair;
+        boolean toUnicodeParsed;
+        Map<Integer, String> toUnicodeMap;
 
         FontInfo(PDFont font, String baseFont, String fontKey) {
             this.font = font;
@@ -415,8 +446,9 @@ public final class GarbledTextFixer {
             stat.usedCodes = info.usedCodes.size();
             result.codesUsed += info.usedCodes.size();
             if (!info.usedCodes.isEmpty()) {
+                boolean fake = hasFakeUnicode(info);
                 info.forceRepair = false;
-                info.garbled = isGarbled(info);
+                info.garbled = fake || isGarbled(info);
                 stat.garbled = info.garbled;
                 if (info.garbled) {
                     result.fontsGarbled++;
@@ -437,14 +469,18 @@ public final class GarbledTextFixer {
         }
         for (FontInfo info : fontMap.values()) {
             FontStat stat = byKey.get(info.fontKey);
-            if (stat == null || !stat.garbled) {
+            if (stat == null) {
                 continue;
             }
             int mapped = 0;
             for (int code : info.usedCodes) {
-                if (isValidUnicode(safeToUnicode(info.font, code))) {
+                if (isValidUnicode(unicodeFor(info, code))) {
                     mapped++;
                 }
+            }
+            Map<Integer, String> map = toUnicodeMap(info);
+            if (mapped == 0 && map != null && !map.isEmpty()) {
+                mapped = Math.min(info.usedCodes.size(), map.size());
             }
             stat.mappedCodes = mapped;
         }
@@ -474,8 +510,9 @@ public final class GarbledTextFixer {
             stat.usedCodes = info.usedCodes.size();
             result.codesUsed += info.usedCodes.size();
             if (!info.usedCodes.isEmpty()) {
-                info.forceRepair = options.forceRepair;
-                info.garbled = options.forceRepair || isGarbled(info);
+                boolean fake = hasFakeUnicode(info);
+                info.forceRepair = options.forceRepair || fake;
+                info.garbled = options.forceRepair || fake || isGarbled(info);
                 stat.garbled = info.garbled;
                 if (info.garbled) {
                     broken.add(info);
@@ -735,11 +772,35 @@ public final class GarbledTextFixer {
     // ------------------------------------------------------------------
 
     private static boolean isGarbled(FontInfo info) {
+        Map<Integer, String> map = toUnicodeMap(info);
+        if (map != null && !map.isEmpty()) {
+            int total = 0;
+            int valid = 0;
+            int step = Math.max(1, map.size() / 16);
+            int index = 0;
+            for (String u : map.values()) {
+                if (index++ % step != 0) {
+                    continue;
+                }
+                total++;
+                if (isValidUnicode(u)) {
+                    valid++;
+                }
+            }
+            if (total == 0) {
+                return false;
+            }
+            if (valid >= Math.ceil(total * 0.5)) {
+                // The table looks valid, but it may map CJK glyphs to Latin.
+                return hasFakeUnicode(info);
+            }
+            return true;
+        }
         int total = 0;
         int bad = 0;
         for (int code : info.usedCodes) {
             total++;
-            if (!isValidUnicode(safeToUnicode(info.font, code))) {
+            if (!isValidUnicode(unicodeFor(info, code))) {
                 bad++;
             }
         }
@@ -748,6 +809,193 @@ public final class GarbledTextFixer {
         }
         // Sparse or PUA mappings only are a clear sign of a broken font.
         return bad >= Math.max(1, (int) Math.ceil(total * 0.5));
+    }
+
+    /**
+     * True when the document contains at least one font that needs a repaired
+     * Unicode mapping. This is the cheap check to run before calling
+     * {@link #repair(PDDocument, Options)}.
+     */
+    public static boolean needsRepair(PDDocument document) throws IOException {
+        return scan(document).needsRepair();
+    }
+
+    /**
+     * Detects fonts whose ToUnicode table exists but maps real CJK glyphs to
+     * Latin characters (the pattern produced by some FzBookMaker exports).
+     * Such fonts are treated like fonts without ToUnicode and rebuilt from
+     * glyph shapes.
+     */
+    private static boolean hasFakeUnicode(FontInfo info) {
+        Map<Integer, String> map = toUnicodeMap(info);
+        List<Integer> codes = new ArrayList<Integer>();
+        if (map != null && !map.isEmpty()) {
+            codes.addAll(map.keySet());
+        } else {
+            codes.addAll(info.usedCodes);
+        }
+        if (codes.isEmpty()) {
+            return false;
+        }
+        int samples = 0;
+        int cjkGlyphs = 0;
+        int valid = 0;
+        int latinMappings = 0;
+        int step = Math.max(1, codes.size() / 16);
+        int index = 0;
+        for (int code : codes) {
+            if (index++ % step != 0) {
+                continue;
+            }
+            String u = map != null ? map.get(code) : unicodeFor(info, code);
+            boolean ok = isValidUnicode(u);
+            if (ok) {
+                valid++;
+                if (looksLatin(u)) {
+                    latinMappings++;
+                }
+            }
+            try {
+                GeneralPath path = glyphPath(info.font, code);
+                if (path != null && !path.getBounds2D().isEmpty()) {
+                    double sx = info.font.getFontMatrix().getScaleX();
+                    if (!(sx > 0) || Double.isNaN(sx)) {
+                        sx = 0.001;
+                    }
+                    double w = path.getBounds2D().getWidth() * sx;
+                    double h = path.getBounds2D().getHeight() * sx;
+                    if (w >= 0.55 && h >= 0.55) {
+                        cjkGlyphs++;
+                    }
+                }
+            } catch (Exception ignored) {
+                // A font that cannot expose a path is handled by isGarbled.
+            }
+            samples++;
+            if (samples >= 16) {
+                break;
+            }
+        }
+        if (samples < 4 || cjkGlyphs < samples * 0.5) {
+            return false;
+        }
+        return valid > 0 && latinMappings >= valid * 0.6;
+    }
+
+    private static boolean looksLatin(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            if (cp > 0xff) {
+                return false;
+            }
+            i += Character.charCount(cp);
+        }
+        return true;
+    }
+
+    /** Unicode from the font's own ToUnicode stream, falling back to PDFBox. */
+    private static Map<Integer, String> toUnicodeMap(FontInfo info) {
+        if (!info.toUnicodeParsed) {
+            info.toUnicodeParsed = true;
+            info.toUnicodeMap = parseToUnicode(info.font);
+        }
+        return info.toUnicodeMap;
+    }
+
+    private static String unicodeFor(FontInfo info, int code) {
+        Map<Integer, String> map = toUnicodeMap(info);
+        if (map != null) {
+            String u = map.get(code);
+            if (u != null) {
+                return u;
+            }
+        }
+        return safeToUnicode(info.font, code);
+    }
+
+    /**
+     * Minimal ToUnicode CMap reader. PDFBox does not expose the raw table, and
+     * some repaired files are only understood by other viewers; parsing the
+     * bfchar/bfrange entries directly makes detection deterministic.
+     */
+    private static Map<Integer, String> parseToUnicode(PDFont font) {
+        try {
+            COSBase base = font.getCOSObject().getDictionaryObject(
+                    COSName.getPDFName("ToUnicode"));
+            if (!(base instanceof COSStream)) {
+                return null;
+            }
+            byte[] data = readAll(((COSStream) base).createInputStream());
+            String text = new String(data, StandardCharsets.ISO_8859_1);
+            Map<Integer, String> map = new HashMap<Integer, String>();
+            Matcher chars = Pattern.compile("beginbfchar(.*?)endbfchar",
+                    Pattern.DOTALL).matcher(text);
+            while (chars.find()) {
+                Matcher pair = Pattern.compile("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>")
+                        .matcher(chars.group(1));
+                while (pair.find()) {
+                    map.put(Integer.parseInt(pair.group(1), 16), decodeUtf16(pair.group(2)));
+                }
+            }
+            Matcher ranges = Pattern.compile("beginbfrange(.*?)endbfrange",
+                    Pattern.DOTALL).matcher(text);
+            while (ranges.find()) {
+                String block = ranges.group(1);
+                Matcher simple = Pattern.compile(
+                        "<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>")
+                        .matcher(block);
+                while (simple.find()) {
+                    int lo = Integer.parseInt(simple.group(1), 16);
+                    int hi = Integer.parseInt(simple.group(2), 16);
+                    String target = decodeUtf16(simple.group(3));
+                    for (int c = lo; c <= hi && c - lo < 65536; c++) {
+                        map.put(c, incrementLast(target, c - lo));
+                    }
+                }
+                Matcher arrays = Pattern.compile(
+                        "<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*\\[(.*?)\\]",
+                        Pattern.DOTALL).matcher(block);
+                while (arrays.find()) {
+                    int lo = Integer.parseInt(arrays.group(1), 16);
+                    int hi = Integer.parseInt(arrays.group(2), 16);
+                    Matcher target = Pattern.compile("<([0-9A-Fa-f]+)>")
+                            .matcher(arrays.group(3));
+                    int c = lo;
+                    while (target.find() && c <= hi) {
+                        map.put(c++, decodeUtf16(target.group(1)));
+                    }
+                }
+            }
+            return map;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String decodeUtf16(String hex) {
+        if (hex == null || hex.isEmpty()) {
+            return "";
+        }
+        if ((hex.length() & 1) == 1) {
+            hex = hex + "0";
+        }
+        byte[] bytes = new byte[hex.length() / 2];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return new String(bytes, StandardCharsets.UTF_16BE);
+    }
+
+    private static String incrementLast(String value, int delta) {
+        if (value == null || value.isEmpty()) {
+            return value;
+        }
+        char[] chars = value.toCharArray();
+        chars[chars.length - 1] = (char) (chars[chars.length - 1] + delta);
+        return new String(chars);
     }
 
     private static String safeToUnicode(PDFont font, int code) {
@@ -1264,7 +1512,7 @@ public final class GarbledTextFixer {
             }
         }
         if (!info.forceRepair) {
-            String existing = safeToUnicode(info.font, code);
+            String existing = unicodeFor(info, code);
             if (isValidUnicode(existing) && !existing.isEmpty()) {
                 return existing.charAt(0);
             }
@@ -1574,7 +1822,7 @@ public final class GarbledTextFixer {
                     continue;
                 }
                 if (!info.forceRepair) {
-                    String existing = safeToUnicode(info.font, code);
+                    String existing = unicodeFor(info, code);
                     if (isValidUnicode(existing) && !existing.isEmpty()) {
                         info.finalMap.put(code, existing);
                         continue;
